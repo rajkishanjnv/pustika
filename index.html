@@ -66,10 +66,10 @@ input[type=range]{accent-color:var(--acc);width:110px}
 #pages.nogap{gap:0}
 .page{position:relative;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.15),0 12px 28px -16px rgba(0,0,0,.45);flex:none}
 #pages.nogap .page{box-shadow:none}
-.page canvas{position:absolute;inset:0;width:100%;height:100%}
+.page canvas,.page svg{position:absolute;inset:0;width:100%;height:100%;overflow:hidden}
 .page .imgs{position:absolute;inset:0;pointer-events:none}
 #pages.sel .imgs{pointer-events:auto}
-#pages.sel .ink{pointer-events:none}
+#pages.sel .inks{pointer-events:none}
 #pages.nocur .page{cursor:none}
 .page{cursor:crosshair}
 .im{position:absolute;touch-action:none}
@@ -154,7 +154,8 @@ dialog input[type=text]{border-color:var(--line);width:100%}
     <button id="bBg" title="Background"><svg class="i"><use href="#ic-palette"/></svg><span class="lbl">Background</span></button>
     <button id="bPic" title="Insert picture"><svg class="i"><use href="#ic-photo"/></svg><span class="lbl">Picture</span></button>
     <button id="bAdd" title="Add page"><svg class="i"><use href="#ic-page"/></svg><span class="lbl">Add page</span></button>
-    <button id="bExport" title="Export PDF"><svg class="i"><use href="#ic-share"/></svg><span class="lbl">Export PDF</span></button>
+    <button id="bExport" title="Export as vector PDF"><svg class="i"><use href="#ic-share"/></svg><span class="lbl">PDF</span></button>
+    <button id="bSvg" title="Export as SVG (vector)"><svg class="i"><use href="#ic-share"/></svg><span class="lbl">SVG</span></button>
     <button id="bSet2" title="Settings"><svg class="i"><use href="#ic-gear"/></svg></button>
     <button id="bFull" title="Full screen"><svg class="i"><use href="#ic-full"/></svg></button>
   </div>
@@ -219,7 +220,7 @@ dialog input[type=text]{border-color:var(--line);width:100%}
   <label class="t">Pen only (palm rejection; fingers scroll) <input type="checkbox" id="sPen"></label>
   <label class="t">Hide mouse pointer over pages <input type="checkbox" id="sCur"></label>
   <label class="t">Gaps between pages <input type="checkbox" id="sGap"></label>
-  <label class="t">Sharpness <span class="seg" id="sQual"></span></label>
+  <label class="t">Imported PDF quality <span class="seg" id="sQual"></span></label>
   <label class="t">Scribble to erase <input type="checkbox" id="sScr"></label>
   <label class="t">Hold to make shape <input type="checkbox" id="sShape"></label>
   <h3>Pen colours</h3>
@@ -385,44 +386,89 @@ async function drawBg(ctx, pg, k) {
   } else drawPaper(ctx, pg.paper, pg.color, pg.w, pg.h, k);
 }
 const pw = p => .4 + (p ?? .5) * 1.2;
-function drawStroke(ctx, s, k) {
-  const p = s.p; if (!p.length) return;
-  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-  if (s.t === 'erase') { ctx.globalCompositeOperation = 'destination-out'; ctx.strokeStyle = ctx.fillStyle = '#000'; }
-  else ctx.strokeStyle = ctx.fillStyle = s.c;
-  if (s.t === 'hl' || s.t === 'erase') {
-    if (s.t === 'hl') ctx.globalAlpha = .35;
-    ctx.lineWidth = s.w * k; ctx.beginPath(); ctx.moveTo(p[0][0] * k, p[0][1] * k);
-    for (let i = 1; i < p.length; i++) ctx.lineTo(p[i][0] * k, p[i][1] * k);
-    if (p.length === 1) ctx.lineTo(p[0][0] * k + .1, p[0][1] * k);
-    ctx.stroke();
-  } else {
-    if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0] * k, p[0][1] * k, s.w * pw(p[0][2]) * k / 2, 0, 7); ctx.fill(); }
-    else penPieces(ctx, s, k, 0, p.length);
-  }
-  ctx.restore();
-}
-// Smooth pen: each piece is a curve from the middle of one segment to the middle of the next,
-// bent through the real point, so corners are round and edges are clean at any zoom.
-const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+const NS = 'http://www.w3.org/2000/svg';
+const f2 = v => Math.round(v * 100) / 100;
 function pAt(p, i) { const a = p[Math.max(0, i - 1)], b = p[i], c = p[Math.min(p.length - 1, i + 1)]; return ((a[2] ?? .5) + 2 * (b[2] ?? .5) + (c[2] ?? .5)) / 4; }
-function penPieces(ctx, s, k, from, to) {
-  const p = s.p, n = p.length;
-  ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = s.c;
-  for (let i = Math.max(0, from); i < Math.min(to, n); i++) {
-    ctx.lineWidth = s.w * pw(pAt(p, i)) * k;
-    ctx.beginPath();
-    if (i === 0) { const m = mid(p[0], p[1]); ctx.moveTo(p[0][0] * k, p[0][1] * k); ctx.lineTo(m[0] * k, m[1] * k); }
-    else if (i === n - 1) { const m = mid(p[n - 2], p[n - 1]); ctx.moveTo(m[0] * k, m[1] * k); ctx.lineTo(p[n - 1][0] * k, p[n - 1][1] * k); }
-    else { const a = mid(p[i - 1], p[i]), b = mid(p[i], p[i + 1]); ctx.moveTo(a[0] * k, a[1] * k); ctx.quadraticCurveTo(p[i][0] * k, p[i][1] * k, b[0] * k, b[1] * k); }
-    ctx.stroke();
+
+// Pen stroke -> filled outline polygon (smoothed points, pressure width, round caps). Vector at any zoom.
+const outlines = new WeakMap();
+function outline(s, live) {
+  if (!live && outlines.has(s)) return outlines.get(s);
+  const pts = [];
+  for (const q of s.p) {                                   // light streamlining removes hand jitter
+    const l = pts[pts.length - 1];
+    if (!l) { pts.push([q[0], q[1], q[2] ?? .5]); continue; }
+    const x = l[0] + (q[0] - l[0]) * .65, y = l[1] + (q[1] - l[1]) * .65;
+    if (Math.hypot(x - l[0], y - l[1]) > .25) pts.push([x, y, q[2] ?? .5]);
+  }
+  const last = s.p[s.p.length - 1];
+  if (s.p.length > 1 && pts.length > 1) pts[pts.length - 1] = [last[0], last[1], last[2] ?? .5]; else if (s.p.length > 1) pts.push([last[0], last[1], last[2] ?? .5]);
+  const rad = i => s.w * pw(pAt(pts, i)) / 2;
+  let poly;
+  if (pts.length < 2) {
+    const r = rad(0); poly = Array.from({length: 16}, (_, i) => [pts[0][0] + r * Math.cos(i / 16 * 2 * Math.PI), pts[0][1] + r * Math.sin(i / 16 * 2 * Math.PI)]);
+  } else {
+    const L = [], R = [], n = pts.length, dir = [];
+    for (let i = 0; i < n; i++) {
+      const a = pts[Math.max(0, i - 1)], c = pts[Math.min(n - 1, i + 1)];
+      let dx = c[0] - a[0], dy = c[1] - a[1]; const len = Math.hypot(dx, dy) || 1; dx /= len; dy /= len; dir.push([dx, dy]);
+      const r = rad(i); L.push([pts[i][0] - dy * r, pts[i][1] + dx * r]); R.push([pts[i][0] + dy * r, pts[i][1] - dx * r]);
+    }
+    const cap = (c, d, r, start) => {                      // half circle around an end
+      const th = Math.atan2(d[1], d[0]), out = [];
+      for (let k = 1; k < 8; k++) { const a = start ? th - Math.PI / 2 - k / 8 * Math.PI : th + Math.PI / 2 - k / 8 * Math.PI; out.push([c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]); }
+      return out;
+    };
+    poly = [...L, ...cap(pts[n - 1], dir[n - 1], rad(n - 1), false), ...R.reverse(), ...cap(pts[0], dir[0], rad(0), true)];
+  }
+  if (!live) outlines.set(s, poly);
+  return poly;
+}
+// Closed polygon -> smooth SVG path (curves through the middles of the edges)
+function polyPath(poly) {
+  const n = poly.length, m = i => { const a = poly[i % n], b = poly[(i + 1) % n]; return [f2((a[0] + b[0]) / 2), f2((a[1] + b[1]) / 2)]; };
+  let d = `M${m(0).join(' ')}`;
+  for (let i = 1; i <= n; i++) { const c = poly[i % n], e = m(i); d += `Q${f2(c[0])} ${f2(c[1])} ${e[0]} ${e[1]}`; }
+  return d + 'Z';
+}
+const linePath = p => 'M' + p.map(q => f2(q[0]) + ' ' + f2(q[1])).join('L') + (p.length === 1 ? 'l.01 0' : '');
+function strokeSVG(s, live) {
+  const c = esc(s.c);
+  if (s.t === 'hl') return `<path d="${linePath(s.p)}" fill="none" stroke="${c}" stroke-opacity=".35" stroke-width="${s.w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  if (s.t === 'erase') return `<path d="${linePath(s.p)}" fill="none" stroke="#000" stroke-width="${s.w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+  return `<path d="${polyPath(outline(s, live))}" fill="${c}"/>`;
+}
+function inkSVG(pg) {
+  const er = pg.strokes.filter(s => s.t === 'erase'), body = pg.strokes.filter(s => s.t !== 'erase').map(s => strokeSVG(s)).join('');
+  if (!er.length) return body;                              // old pixel-eraser marks: shown with a mask
+  return `<mask id="m-${pg.id}" maskUnits="userSpaceOnUse" x="0" y="0" width="${pg.w}" height="${pg.h}"><rect width="${pg.w}" height="${pg.h}" fill="#fff"/>${er.map(x => strokeSVG(x)).join('')}</mask><g mask="url(#m-${pg.id})">${body}</g>`;
+}
+// Paper as vector
+function paperSVG(pg) {
+  const w = pg.w, h = pg.h, dark = DARK.has(pg.color), line = dark ? 'rgba(255,255,255,.22)' : 'rgba(0,0,0,.16)', dotc = dark ? 'rgba(255,255,255,.3)' : 'rgba(0,0,0,.28)';
+  let out = `<rect width="${w}" height="${h}" fill="${COLORS[pg.color] || '#fff'}"/>`, d = '';
+  if (pg.paper === 'lined') for (let y = 80; y < h - 30; y += 28) d += `M30 ${y}H${f2(w - 30)}`;
+  if (pg.paper === 'grid') { for (let x = 0; x <= w; x += 20) d += `M${x} 0V${f2(h)}`; for (let y = 0; y <= h; y += 20) d += `M0 ${y}H${f2(w)}`; }
+  if (d) out += `<path d="${d}" stroke="${line}" stroke-width=".6" fill="none"/>`;
+  if (pg.paper === 'dotted') out += `<pattern id="dp-${pg.id}" x="10" y="10" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="10" cy="10" r="1" fill="${dotc}"/></pattern><rect x="10" y="10" width="${f2(w - 20)}" height="${f2(h - 20)}" fill="url(#dp-${pg.id})"/>`;
+  return out;
+}
+
+// ---- canvas versions (only for small thumbnails) ----
+function drawInk(ctx, pg, k) {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height); ctx.setTransform(k, 0, 0, k, 0, 0);
+  for (const s of pg.strokes) {
+    ctx.save();
+    if (s.t === 'pen') { ctx.fillStyle = s.c; ctx.fill(new Path2D(polyPath(outline(s)))); }
+    else {
+      ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = s.w;
+      if (s.t === 'erase') { ctx.globalCompositeOperation = 'destination-out'; ctx.strokeStyle = '#000'; } else { ctx.globalAlpha = .35; ctx.strokeStyle = s.c; }
+      ctx.stroke(new Path2D(linePath(s.p)));
+    }
+    ctx.restore();
   }
 }
-function drawInk(ctx, pg, k) {
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-  for (const s of pg.strokes) drawStroke(ctx, s, k);
-}
-// Full page (paper + pictures + ink) into one canvas: thumbnails and PDF export
+// Full page (paper + pictures + ink) into one small canvas: thumbnails
 async function renderFull(pg, k) {
   const c = document.createElement('canvas'); c.width = Math.round(pg.w * k); c.height = Math.round(pg.h * k);
   const ctx = c.getContext('2d'); await drawBg(ctx, pg, k);
@@ -594,10 +640,12 @@ async function importPdf(file) {
     const n = makeNote(file.name.replace(/\.pdf$/i, '')); n.pages = []; n.imported = true; n.folder = S.folder || undefined;
     for (let i = 1; i <= pdf.numPages; i++) {
       toast(`Importing page ${i} of ${pdf.numPages}…`, 60000);
-      const page = await pdf.getPage(i); const vp1 = page.getViewport({scale: 1}); const vp = page.getViewport({scale: 2});
+      // quality: Normal = 2×, High = 3×, Sharpest = 4× (about 290 dpi), stored as lossless PNG
+      const q = {1: 2, 1.5: 3, 2: 4}[S.quality] || 3;
+      const page = await pdf.getPage(i); const vp1 = page.getViewport({scale: 1}); const vp = page.getViewport({scale: q});
       const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
       await page.render({canvasContext: c.getContext('2d'), viewport: vp}).promise;
-      const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .9)); const id = uid(); await blobPut(id, blob);
+      const blob = await new Promise(r => c.toBlob(r, 'image/png')); const id = uid(); await blobPut(id, blob);
       n.pages.push({id: uid(), kind: 'pdf', w: vp1.width, h: vp1.height, bg: id, strokes: [], images: []});
     }
     await dbPut(n); toast('Imported ' + pdf.numPages + ' pages'); openNote(n);
@@ -622,7 +670,7 @@ function buildPages() {
   pagesEl.innerHTML = ''; const keep = new Map();
   for (const pg of note.pages) {
     let el = els.get(pg.id);
-    if (!el) { el = document.createElement('div'); el.className = 'page'; el.innerHTML = '<canvas class="bg"></canvas><div class="imgs"></div><canvas class="ink"></canvas>'; }
+    if (!el) { el = document.createElement('div'); el.className = 'page'; el.innerHTML = `<svg class="bgs" xmlns="${NS}" preserveAspectRatio="none"></svg><div class="imgs"></div><svg class="inks" xmlns="${NS}" preserveAspectRatio="none"></svg>`; }
     el._pg = pg; keep.set(pg.id, el); pagesEl.append(el); io.observe(el); buildImgs(el);
   }
   els = keep; pagesEl.append(dot); layout(); if (note) updateCur();
@@ -631,26 +679,27 @@ function layout() {
   const avail = Math.max(260, scroller.clientWidth - (document.body.classList.contains('full') ? 0 : 32));
   const maxW = Math.max(...note.pages.map(p => p.w), 1);
   scale = Math.min(avail, 880 * maxW / A4[0]) / maxW * zoom;
-  for (const el of els.values()) { el.style.width = el._pg.w * scale + 'px'; el.style.height = el._pg.h * scale + 'px'; if (el._r) renderEl(el); }
+  for (const el of els.values()) { el.style.width = el._pg.w * scale + 'px'; el.style.height = el._pg.h * scale + 'px'; }
   pagesEl.classList.toggle('nogap', !S.gaps);
   $('#zoomTxt').textContent = Math.round(zoom * 100) + '%';
   placeDot();
 }
-async function renderEl(el) {
-  const pg = el._pg, dpr = Math.min((devicePixelRatio || 1) * (S.quality || 1), 4);
-  let k = scale * dpr;
-  const maxPx = 20e6;                                   // keep each page canvas within browser limits
-  if (pg.w * k * pg.h * k > maxPx) k = Math.sqrt(maxPx / (pg.w * pg.h));
-  const W = Math.round(pg.w * k), H = Math.round(pg.h * k);
-  const [bg, ink] = el.querySelectorAll('canvas');
-  for (const c of [bg, ink]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H; c.getContext('2d').imageSmoothingQuality = 'high'; }
-  el._k = k; el._r = true;
-  drawInk(ink.getContext('2d'), pg, k);
-  await drawBg(bg.getContext('2d'), pg, k);
+function renderEl(el) {
+  const pg = el._pg, vb = `0 0 ${pg.w} ${pg.h}`;
+  for (const v of el.querySelectorAll('svg')) v.setAttribute('viewBox', vb);
+  el._r = true;
+  renderBgEl(el); el.querySelector('.inks').innerHTML = inkSVG(pg);
 }
-function freeEl(el) { el._r = false; for (const c of el.querySelectorAll('canvas')) { c.width = 1; c.height = 1; } }
-function redrawInk(pg) { const el = els.get(pg.id); if (el && el._r) drawInk(el.querySelector('.ink').getContext('2d'), pg, el._k); }
-function redrawBg(pg) { const el = els.get(pg.id); if (el && el._r) drawBg(el.querySelector('.bg').getContext('2d'), pg, el._k); }
+function renderBgEl(el) {
+  const pg = el._pg, bg = el.querySelector('.bgs');
+  if (pg.kind === 'pdf') {
+    bg.innerHTML = `<rect width="${pg.w}" height="${pg.h}" fill="#fff"/>`;
+    if (pg.bg) urlFor(pg.bg).then(u => { if (u && el._pg === pg) bg.innerHTML = `<rect width="${pg.w}" height="${pg.h}" fill="#fff"/><image href="${u}" width="${pg.w}" height="${pg.h}" preserveAspectRatio="none"/>`; });
+  } else bg.innerHTML = paperSVG(pg);
+}
+function freeEl(el) { el._r = false; for (const v of el.querySelectorAll('svg')) v.innerHTML = ''; }
+function redrawInk(pg) { const el = els.get(pg.id); if (el && el._r) el.querySelector('.inks').innerHTML = inkSVG(pg); }
+function redrawBg(pg) { const el = els.get(pg.id); if (el && el._r) renderBgEl(el); }
 
 function snapshot(pg) { undo.push({id: pg.id, strokes: pg.strokes.slice(), images: pg.images.map(o => ({...o}))}); if (undo.length > 200) undo.shift(); redo = []; }
 function restore(from, to) {
@@ -807,8 +856,9 @@ function drawTrail() {
     ctx.globalAlpha = Math.max(0, k); ctx.lineWidth = w * (.35 + .65 * k);
     ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
   }
-  if (trail.length) trailRAF = requestAnimationFrame(drawTrail);
+  if (trail.length && frozenAt === null) trailRAF = requestAnimationFrame(drawTrail);   // a frozen tail is drawn once
 }
+scroller.addEventListener('scroll', () => { if (trail.length && !trailRAF) trailRAF = requestAnimationFrame(drawTrail); }, {passive: true});
 function placeDot() {
   const on = S.dot || S.tool === 'laser', at = hoverPt || anchor;
   if (!on || !at || !note) { dot.style.display = 'none'; return; }
@@ -842,18 +892,17 @@ function startDraw(e) {
   const el = e.target.closest('.page'); if (!el || !el._r) return;
   e.preventDefault(); pagesEl.setPointerCapture(e.pointerId);
   penDown = e.pointerType === 'pen';
-  const pg = el._pg, pt = pagePoint(el, e), ink = el.querySelector('.ink'), ctx = ink.getContext('2d');
+  const pg = el._pg, pt = pagePoint(el, e), inks = el.querySelector('.inks');
   hoverPt = null; anchor = {id: pg.id, x: pt[0], y: pt[1]};
   if (frozenAt !== null) { const pause = performance.now() - frozenAt; for (const q of trail) q.t += pause; frozenAt = null; }
   trailStroke++; addTrail(pg.id, pt[0], pt[1]);
-  drawing = {id: e.pointerId, el, pg, ctx, touch: e.pointerType === 'touch', tool: S.tool, holdPt: pt, holdT: performance.now()};
+  drawing = {id: e.pointerId, el, pg, inks, touch: e.pointerType === 'touch', tool: S.tool, holdPt: pt, holdT: performance.now()};
   if (S.tool === 'laser') { placeDot(); return; }
   snapshot(pg);
-  if (S.tool === 'erase' && S.eraseMode === 'obj') { drawing.removed = 0; eraseAt(pt); placeDot(); return; }
-  const t = S.tool === 'erase' ? 'erase' : S.tool;
-  const w = t === 'hl' ? S.width * 5 : t === 'erase' ? Math.max(8, S.width * 5) : S.width;
+  if (S.tool === 'erase') { drawing.removed = 0; eraseAt(pt); placeDot(); return; }
+  const t = S.tool, w = t === 'hl' ? S.width * 5 : S.width;
   drawing.s = {t, c: S.ink, w, p: [pt]};
-  if (t !== 'pen') { const snap = document.createElement('canvas'); snap.width = ink.width; snap.height = ink.height; snap.getContext('2d').drawImage(ink, 0, 0); drawing.snap = snap; }
+  drawing.live = document.createElementNS(NS, 'g'); inks.append(drawing.live);
   liveDraw(); placeDot();
 }
 /* ---------- hold to make shape / scribble to erase ---------- */
@@ -929,18 +978,42 @@ function scribbleErase(pg, s) {
   return pg.strokes.length < before;
 }
 
+// Object eraser removes whole strokes; pixel eraser cuts strokes where it passes (stays vector)
 function eraseAt(pt) {
-  const pg = drawing.pg, r = Math.max(6, S.width * 3); const before = pg.strokes.length;
-  pg.strokes = pg.strokes.filter(s => s.t === 'erase' || !s.p.some(q => Math.hypot(q[0] - pt[0], q[1] - pt[1]) < r + s.w / 2));
-  if (pg.strokes.length !== before) { drawing.removed += before - pg.strokes.length; redrawInk(pg); }
+  const pg = drawing.pg; let changed = false;
+  if (S.eraseMode === 'obj') {
+    const r = Math.max(6, S.width * 3), before = pg.strokes.length;
+    pg.strokes = pg.strokes.filter(s => !s.p.some(q => Math.hypot(q[0] - pt[0], q[1] - pt[1]) < r + s.w / 2));
+    changed = pg.strokes.length !== before;
+  } else {
+    const r = Math.max(4, S.width * 2.5), out = [];
+    for (const s of pg.strokes) {
+      const hit = q => Math.hypot(q[0] - pt[0], q[1] - pt[1]) < r + (s.t === 'erase' ? 0 : s.w / 2);
+      if (s.t === 'erase' || !s.p.some(hit) && !segHit(s.p, pt, r + s.w / 2)) { out.push(s); continue; }
+      changed = true; let piece = [];
+      for (const q of densify(s.p)) { if (hit(q)) { if (piece.length > 1) out.push({...s, p: piece}); piece = []; } else piece.push(q); }
+      if (piece.length > 1) out.push({...s, p: piece});
+    }
+    if (changed) pg.strokes = out;
+  }
+  if (changed) { drawing.removed++; scheduleInk(pg); }
 }
-function liveDraw(from) {
-  const d = drawing, s = d.s, k = d.el._k;
-  if (s.t === 'pen') {
-    d.ctx.save(); d.ctx.setTransform(1, 0, 0, 1, 0, 0); d.ctx.fillStyle = s.c;
-    if (s.p.length === 1) drawStroke(d.ctx, s, k); else penPieces(d.ctx, s, k, Math.max(0, (from || 1) - 2), s.p.length - 1);
-    d.ctx.restore();
-  } else { d.ctx.setTransform(1, 0, 0, 1, 0, 0); d.ctx.clearRect(0, 0, d.snap.width, d.snap.height); d.ctx.drawImage(d.snap, 0, 0); drawStroke(d.ctx, s, k); }
+function segHit(p, pt, r) { for (let i = 1; i < p.length; i++) if (distSeg(pt, p[i - 1], p[i]) < r) return true; return false; }
+function densify(p) {                                    // points at most 1.5 apart, so cuts are clean
+  const out = [p[0]];
+  for (let i = 1; i < p.length; i++) {
+    const a = p[i - 1], b = p[i], n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 1.5);
+    for (let j = 1; j <= n; j++) out.push([f2(a[0] + (b[0] - a[0]) * j / n), f2(a[1] + (b[1] - a[1]) * j / n), (a[2] ?? .5) + ((b[2] ?? .5) - (a[2] ?? .5)) * j / n]);
+  }
+  return out;
+}
+let inkRAF = 0, inkPg = null;
+function scheduleInk(pg) { inkPg = pg; if (!inkRAF) inkRAF = requestAnimationFrame(() => { inkRAF = 0; redrawInk(inkPg); }); }
+// The stroke being drawn is one live SVG path, updated once per frame
+let liveRAF = 0;
+function liveDraw() {
+  if (liveRAF) return;
+  liveRAF = requestAnimationFrame(() => { liveRAF = 0; const d = drawing; if (d && d.s && d.live) d.live.innerHTML = strokeSVG(d.s, true); });
 }
 pagesEl.addEventListener('pointermove', e => {
   if (touches.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
@@ -955,7 +1028,7 @@ pagesEl.addEventListener('pointermove', e => {
     const last = drawing.s.p[drawing.s.p.length - 1]; anchor = {id: drawing.pg.id, x: last[0], y: last[1]};
     if (Math.hypot(last[0] - drawing.holdPt[0], last[1] - drawing.holdPt[1]) > 3) { drawing.holdPt = last; drawing.holdT = performance.now(); }
     addTrail(drawing.pg.id, last[0], last[1]);
-    liveDraw(n); placeDot(); return;
+    liveDraw(); placeDot(); return;
   }
   // hover (pen hovering or mouse moving): light dot follows
   if ((e.pointerType === 'pen' || e.pointerType === 'mouse') && !e.buttons && (S.dot || S.tool === 'laser')) {
@@ -972,23 +1045,26 @@ function endPointer(e) {
   if (d.tool === 'laser') { placeDot(); return; }
   if (d.s) {
     const held = performance.now() - d.holdT >= 500;
-    if (held && S.shapes && d.s.t !== 'erase' && (d.shape = recognizeShape(d.s.p))) {      // hold to make shape
+    cancelAnimationFrame(liveRAF); liveRAF = 0;
+    if (held && S.shapes && (d.shape = recognizeShape(d.s.p))) {                          // hold to make shape
       d.s.p = d.shape.map(q => [+q[0].toFixed(1), +q[1].toFixed(1), .5]);
-      d.pg.strokes.push(d.s); drawInk(d.ctx, d.pg, d.el._k);
+      d.pg.strokes.push(d.s); redrawInk(d.pg);
     } else if (S.scribble && d.s.t === 'pen' && scribbleErase(d.pg, d.s)) {             // scribble to erase
-      drawInk(d.ctx, d.pg, d.el._k);
-    } else { d.pg.strokes.push(d.s); drawInk(d.ctx, d.pg, d.el._k); }
+      redrawInk(d.pg);
+    } else { d.pg.strokes.push(d.s); d.live.innerHTML = strokeSVG(d.s); }              // keep the finished path
+
   }
   else if (!d.removed) undo.pop();
   changed(d.pg); placeDot();
   const last = note.pages[note.pages.length - 1];
-  if (d.pg === last && last.kind === 'paper' && d.s && d.s.t !== 'erase') addPage(note.pages.length, false);   // a fresh page appears below
+  if (d.pg === last && last.kind === 'paper' && d.s) addPage(note.pages.length, false);   // a fresh page appears below
 }
 pagesEl.addEventListener('pointerup', endPointer);
 pagesEl.addEventListener('pointercancel', e => { if (drawing && drawing.id === e.pointerId) cancelDraw(); else endPointer(e); });
 function cancelDraw() {
   const d = drawing; if (!d) return; drawing = null; penDown = false;
   if (d.s || d.removed) { const s = undo.pop(); if (s) { d.pg.strokes = s.strokes; } }
+  if (d.live) d.live.remove();
   redrawInk(d.pg);
 }
 function startGesture() {
@@ -1081,6 +1157,7 @@ function setFull(on) {
   setTimeout(() => { if (note) layout(); }, 60);
 }
 $('#bFull').addEventListener('click', () => setFull(true));
+$('#bSvg').addEventListener('click', exportSVG);
 $('#fsExit').addEventListener('click', () => setFull(false));
 $('#fsTools').addEventListener('click', () => { document.body.classList.toggle('notools'); setTimeout(layout, 30); });
 document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && document.body.classList.contains('full')) setFull(false); });
@@ -1109,23 +1186,77 @@ document.addEventListener('keydown', e => {
   if ((k === 'delete' || k === 'backspace') && sel) deleteSel();
 });
 
-/* ---------- export PDF ---------- */
+/* ---------- export: vector PDF and SVG ---------- */
+const exportPages = () => {
+  let pages = note.pages; const last = pages[pages.length - 1];
+  if (pages.length > 1 && last.kind === 'paper' && !last.strokes.length && !last.images.length) pages = pages.slice(0, -1);
+  return pages;
+};
+const fileName = ext => (note.title || 'Note').replace(/[\\/:*?"<>|]/g, '-') + ext;
+const dataURL = blob => new Promise(res => { if (!blob) return res(null); const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => res(null); r.readAsDataURL(blob); });
+const rgba = c => { const m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(c); return m ? [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]] : [0, 0, 0, 1]; };
+
 $('#bExport').addEventListener('click', async () => {
-  if (!note) return; toast('Making PDF…', 60000);
+  if (!note) return; toast('Making vector PDF…', 60000);
   try {
     await loadScript('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js');
-    const {jsPDF} = window.jspdf; let pages = note.pages;
-    const last = pages[pages.length - 1];
-    if (pages.length > 1 && last.kind === 'paper' && !last.strokes.length && !last.images.length) pages = pages.slice(0, -1);
-    let doc;
-    for (const pg of pages) {
-      const c = await renderFull(pg, 2), o = pg.w > pg.h ? 'l' : 'p';
-      if (!doc) doc = new jsPDF({unit: 'pt', format: [pg.w, pg.h], orientation: o}); else doc.addPage([pg.w, pg.h], o);
-      doc.addImage(c.toDataURL('image/jpeg', .9), 'JPEG', 0, 0, pg.w, pg.h);
+    const {jsPDF} = window.jspdf; let doc;
+    const alpha = a => doc.setGState(new doc.GState({opacity: a, 'stroke-opacity': a}));
+    // draw a closed or open polyline with jsPDF's relative "lines" API
+    const shape = (pts, style, closed) => {
+      if (pts.length < 2) return;
+      const rel = []; for (let i = 1; i < pts.length; i++) rel.push([pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]]);
+      doc.lines(rel, pts[0][0], pts[0][1], [1, 1], style, closed);
+    };
+    for (const pg of exportPages()) {
+      const o = pg.w > pg.h ? 'l' : 'p';
+      if (!doc) doc = new jsPDF({unit: 'pt', format: [pg.w, pg.h], orientation: o, compress: true}); else doc.addPage([pg.w, pg.h], o);
+      // background
+      if (pg.kind === 'pdf') {
+        const u = pg.bg && await dataURL(await blobGet(pg.bg));
+        if (u) doc.addImage(u, u.startsWith('data:image/png') ? 'PNG' : 'JPEG', 0, 0, pg.w, pg.h, undefined, 'NONE');
+      } else {
+        doc.setFillColor(COLORS[pg.color] || '#ffffff'); doc.rect(0, 0, pg.w, pg.h, 'F');
+        const dark = DARK.has(pg.color), [r, g, b, a] = rgba(dark ? 'rgba(255,255,255,.22)' : 'rgba(0,0,0,.16)');
+        doc.setDrawColor(r, g, b); doc.setLineWidth(.6); alpha(a);
+        if (pg.paper === 'lined') for (let y = 80; y < pg.h - 30; y += 28) doc.line(30, y, pg.w - 30, y);
+        if (pg.paper === 'grid') { for (let x = 0; x <= pg.w; x += 20) doc.line(x, 0, x, pg.h); for (let y = 0; y <= pg.h; y += 20) doc.line(0, y, pg.w, y); }
+        if (pg.paper === 'dotted') { doc.setFillColor(r, g, b); alpha(dark ? .3 : .28); for (let x = 20; x < pg.w; x += 20) for (let y = 20; y < pg.h; y += 20) doc.circle(x, y, 1, 'F'); }
+        alpha(1);
+      }
+      // pictures
+      for (const im of pg.images) {
+        const u = await dataURL(await blobGet(im.blob));
+        if (u) doc.addImage(u, u.startsWith('data:image/png') ? 'PNG' : 'JPEG', im.x, im.y, im.w, im.h, undefined, 'NONE');
+      }
+      // ink, as vector shapes
+      for (const s of pg.strokes) {
+        if (s.t === 'erase') continue;
+        if (s.t === 'hl') { doc.setDrawColor(s.c); doc.setLineWidth(s.w); doc.setLineCap('round'); doc.setLineJoin('round'); alpha(.35); shape(s.p, 'S', false); alpha(1); }
+        else { doc.setFillColor(s.c); shape(outline(s), 'F', true); }
+      }
     }
-    await saveFile((note.title || 'Note').replace(/[\\/:*?"<>|]/g, '-') + '.pdf', doc.output('blob'));
-  } catch { toast('Could not make the PDF'); }
+    await saveFile(fileName('.pdf'), doc.output('blob'));
+  } catch (err) { toast('Could not make the PDF'); }
 });
+
+// One SVG file with every page stacked, pictures embedded
+async function exportSVG() {
+  if (!note) return; toast('Making SVG…', 60000);
+  const pages = exportPages(), gap = 24, W = Math.max(...pages.map(p => p.w));
+  let y = 0, body = '';
+  for (const pg of pages) {
+    let bg = '';
+    if (pg.kind === 'pdf') { const u = pg.bg && await dataURL(await blobGet(pg.bg)); bg = `<rect width="${pg.w}" height="${pg.h}" fill="#fff"/>` + (u ? `<image href="${u}" width="${pg.w}" height="${pg.h}" preserveAspectRatio="none"/>` : ''); }
+    else bg = paperSVG(pg);
+    let pics = '';
+    for (const im of pg.images) { const u = await dataURL(await blobGet(im.blob)); if (u) pics += `<image href="${u}" x="${f2(im.x)}" y="${f2(im.y)}" width="${f2(im.w)}" height="${f2(im.h)}" preserveAspectRatio="none"/>`; }
+    body += `<g transform="translate(${f2((W - pg.w) / 2)} ${f2(y)})"><svg width="${pg.w}" height="${pg.h}" viewBox="0 0 ${pg.w} ${pg.h}" overflow="hidden">${bg}${pics}${inkSVG(pg)}</svg></g>`;
+    y += pg.h + gap;
+  }
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="${NS}" width="${f2(W)}" height="${f2(y - gap)}" viewBox="0 0 ${f2(W)} ${f2(y - gap)}"><title>${esc(note.title)}</title>${body}</svg>`;
+  await saveFile(fileName('.svg'), new Blob([svg], {type: 'image/svg+xml'}));
+}
 
 /* ---------- background dialog ---------- */
 let bgPick = {};
@@ -1175,7 +1306,7 @@ function openSettings() {
   $('#sLaserC').value = S.laserColor; $('#sLife').value = S.laserLife; $('#sPenLife').value = S.penTailLife;
   $('#sLaserSize').value = S.laserSize;
   swatches($('#sQual'), [['1', 'Normal'], ['1.5', 'High'], ['2', 'Sharpest']], String(S.quality), v => {
-    S.quality = +v; saveS(); if (note) { for (const el of els.values()) if (el._r) renderEl(el); }
+    S.quality = +v; saveS();
   }, true);
   renderPalette();
   $('#dSet').showModal();
