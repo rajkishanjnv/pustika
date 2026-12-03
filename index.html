@@ -70,6 +70,8 @@ input[type=range]{accent-color:var(--acc);width:110px}
 .page .imgs{position:absolute;inset:0;pointer-events:none}
 #pages.sel .imgs{pointer-events:auto}
 #pages.sel .inks{pointer-events:none}
+.page svg.live{pointer-events:none;will-change:transform}
+.page{contain:layout paint}
 #pages.nocur .page{cursor:none}
 .page{cursor:crosshair}
 .im{position:absolute;touch-action:none}
@@ -77,7 +79,7 @@ input[type=range]{accent-color:var(--acc);width:110px}
 .im.s{outline:2px solid var(--acc)}
 .im .h{display:none;position:absolute;right:-11px;bottom:-11px;width:22px;height:22px;border-radius:50%;background:var(--acc);border:3px solid #fff}
 .im.s .h{display:block}
-.dot{position:absolute;border-radius:50%;pointer-events:none;transform:translate(-50%,-50%);border:2px solid #fff;z-index:5;display:none}
+.dot{position:absolute;left:0;top:0;will-change:transform;border-radius:50%;pointer-events:none;transform:translate(-50%,-50%);border:2px solid #fff;z-index:5;display:none}
 #pageNo{position:absolute;left:12px;bottom:12px;background:var(--bar);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--mute);pointer-events:none}
 #rec{position:fixed;right:18px;bottom:18px;display:flex;align-items:center;gap:6px;background:var(--bar);border:1px solid var(--line);border-radius:999px;padding:4px 6px;box-shadow:0 8px 24px -10px rgba(0,0,0,.4);z-index:20}
 #rec .t{font-variant-numeric:tabular-nums;font-weight:700;padding:0 4px}
@@ -110,7 +112,7 @@ input[type=checkbox]{width:20px;height:20px;accent-color:var(--acc)}
 #inks .sw.on{transform:scale(1.12)}
 #inkPick{position:absolute;opacity:0;width:1px;height:1px;pointer-events:none}
 #penDot{border-radius:50%;flex:none;border:1px solid color-mix(in srgb,var(--ink) 25%,transparent)}
-#trail{position:fixed;pointer-events:none;z-index:6}
+#trail{position:fixed;pointer-events:none;z-index:6;overflow:visible;will-change:transform}
 body.full #ed>.top{display:none}
 body.full.notools #tools{display:none}
 #fsBar{position:fixed;top:10px;right:14px;display:none;gap:4px;background:var(--bar);border:1px solid var(--line);border-radius:999px;padding:3px;z-index:21;box-shadow:0 6px 18px -8px rgba(0,0,0,.4)}
@@ -500,7 +502,13 @@ function makeNote(title) {
 }
 const noteSize = () => sizeFor(note.size || S.size, note.cw || S.cw, note.ch || S.ch);
 let saveT;
-function dirty() { if (!note) return; note.modified = Date.now(); clearTimeout(saveT); const n = note; saveT = setTimeout(() => dbPut(n), 400); }
+// Saving copies the whole note, so it waits for a pause in writing instead of interrupting the next word
+let saveNote = null;
+function dirty() { if (!note) return; note.modified = Date.now(); saveNote = note; clearTimeout(saveT); saveT = setTimeout(saveWhenIdle, 1500); }
+function saveWhenIdle() { if (drawing) { saveT = setTimeout(saveWhenIdle, 800); return; } flushSave(); }
+function flushSave() { clearTimeout(saveT); const n = saveNote; saveNote = null; return n ? dbPut(n) : Promise.resolve(); }
+addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
+addEventListener('pagehide', flushSave);
 
 async function showLibrary() {
   note = null; stopEditorSession();
@@ -829,7 +837,14 @@ function styleDot() {
 }
 
 /* ---------- laser tail (fading trail that scrolls with the page) ---------- */
-const trailC = document.createElement('canvas'); trailC.id = 'trail'; document.body.append(trailC);
+// the tail is a vector overlay: only the area the tail covers is repainted each frame
+const trailC = document.createElementNS(NS, 'svg'); trailC.id = 'trail'; document.body.append(trailC);
+const TB = 12, trailPaths = [];
+for (const pass of [0, 1]) for (let g = 0; g < TB; g++) {
+  const e = document.createElementNS(NS, 'path'); e.setAttribute('fill', 'none'); e.setAttribute('stroke-linecap', 'butt'); e.setAttribute('stroke-linejoin', 'round');
+  e._pass = pass; e._g = g; trailC.append(e); trailPaths.push(e);
+}
+let trailBox = '';
 let trail = [], trailStroke = 0, frozenAt = null, trailRAF = 0;
 function addTrail(pgId, x, y) {
   if (!S.laserTail) return;
@@ -841,20 +856,24 @@ function addTrail(pgId, x, y) {
 function drawTrail() {
   trailRAF = 0;
   const r = scroller.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
-  Object.assign(trailC.style, {left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px'});
-  if (trailC.width !== Math.round(r.width * dpr) || trailC.height !== Math.round(r.height * dpr)) { trailC.width = Math.round(r.width * dpr); trailC.height = Math.round(r.height * dpr); }
-  const ctx = trailC.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, r.width, r.height);
+  const box = `${r.left},${r.top},${r.width},${r.height}`;
+  if (box !== trailBox) { trailBox = box; Object.assign(trailC.style, {left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px'}); }
   const now = frozenAt ?? performance.now();
   trail = trail.filter(p => now - p.t < p.life);
-  const pos = p => { const el = els.get(p.id); if (!el) return null; const e = el.getBoundingClientRect(); return [e.left - r.left + p.x / el._pg.w * e.width, e.top - r.top + p.y / el._pg.h * e.height]; };
-  const w = Math.max(2, S.laserSize * .7);
-  ctx.lineCap = 'butt'; ctx.strokeStyle = S.laserColor; ctx.shadowColor = S.laserColor; ctx.shadowBlur = w * 1.5;   // butt ends: no beads where segments overlap
-  for (let i = 1; i < trail.length; i++) {
+  const rects = new Map();
+  const pos = p => { const el = els.get(p.id); if (!el) return null; let e = rects.get(p.id); if (!e) rects.set(p.id, e = el.getBoundingClientRect()); return [e.left - r.left + p.x / el._pg.w * e.width, e.top - r.top + p.y / el._pg.h * e.height]; };
+  const w = Math.max(2, S.laserSize * .7), P = trail.map(pos), D = Array(TB).fill('');
+  for (let i = 1; i < trail.length; i++) {          // segments grouped into 12 fade steps
     const a = trail[i - 1], b = trail[i]; if (a.s !== b.s) continue;
-    const pa = pos(a), pb = pos(b); if (!pa || !pb) continue;
-    const k = 1 - (now - b.t) / b.life;
-    ctx.globalAlpha = Math.max(0, k); ctx.lineWidth = w * (.35 + .65 * k);
-    ctx.beginPath(); ctx.moveTo(pa[0], pa[1]); ctx.lineTo(pb[0], pb[1]); ctx.stroke();
+    const pa = P[i - 1], pb = P[i]; if (!pa || !pb) continue;
+    const k = Math.max(0, 1 - (now - b.t) / b.life), g = Math.min(TB - 1, Math.floor(k * TB));
+    D[g] += `M${pa[0].toFixed(1)} ${pa[1].toFixed(1)}L${pb[0].toFixed(1)} ${pb[1].toFixed(1)}`;
+  }
+  for (const e of trailPaths) {                     // pass 0: soft glow, pass 1: bright core
+    const k = (e._g + .5) / TB, lw = w * (.35 + .65 * k);
+    if (e._d !== D[e._g]) { e._d = D[e._g]; e.setAttribute('d', D[e._g] || 'M0 0'); }
+    const st = `${S.laserColor}|${k}|${lw}`;
+    if (e._st !== st) { e._st = st; e.setAttribute('stroke', S.laserColor); e.setAttribute('stroke-opacity', e._pass ? k : k * .25); e.setAttribute('stroke-width', e._pass ? lw : lw * 2.6); }
   }
   if (trail.length && frozenAt === null) trailRAF = requestAnimationFrame(drawTrail);   // a frozen tail is drawn once
 }
@@ -864,14 +883,14 @@ function placeDot() {
   if (!on || !at || !note) { dot.style.display = 'none'; return; }
   const el = els.get(at.id); if (!el) { dot.style.display = 'none'; return; }
   dot.style.display = 'block'; dot.style.opacity = hoverPt && !drawing ? .55 : 1;
-  dot.style.left = el.offsetLeft + at.x / el._pg.w * el.offsetWidth + 'px';
-  dot.style.top = el.offsetTop + at.y / el._pg.h * el.offsetHeight + 'px';
+  const b = drawing && drawing.el === el ? drawing.box : [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight];
+  dot.style.transform = `translate(${b[0] + at.x / el._pg.w * b[2]}px,${b[1] + at.y / el._pg.h * b[3]}px) translate(-50%,-50%)`;
 }
 
 /* ---------- drawing, erasing, palm rejection, finger scroll ---------- */
 let drawing = null, penDown = false;
 const touches = new Map(); let gesture = null, fling = 0;
-function pagePoint(el, e) { const r = el.getBoundingClientRect(), pg = el._pg; return [+((e.clientX - r.left) / r.width * pg.w).toFixed(1), +((e.clientY - r.top) / r.height * pg.h).toFixed(1), e.pointerType === 'pen' ? (e.pressure || .5) : .5]; }
+function pagePoint(el, e) { const r = (drawing && drawing.el === el && drawing.rect) || el.getBoundingClientRect(), pg = el._pg; return [+((e.clientX - r.left) / r.width * pg.w).toFixed(1), +((e.clientY - r.top) / r.height * pg.h).toFixed(1), e.pointerType === 'pen' ? (e.pressure || .5) : .5]; }
 
 pagesEl.addEventListener('pointerdown', e => {
   cancelAnimationFrame(fling);
@@ -896,13 +915,15 @@ function startDraw(e) {
   hoverPt = null; anchor = {id: pg.id, x: pt[0], y: pt[1]};
   if (frozenAt !== null) { const pause = performance.now() - frozenAt; for (const q of trail) q.t += pause; frozenAt = null; }
   trailStroke++; addTrail(pg.id, pt[0], pt[1]);
-  drawing = {id: e.pointerId, el, pg, inks, touch: e.pointerType === 'touch', tool: S.tool, holdPt: pt, holdT: performance.now()};
+  drawing = {id: e.pointerId, el, pg, inks, touch: e.pointerType === 'touch', tool: S.tool, holdPt: pt, holdT: performance.now(), rect: el.getBoundingClientRect(), box: [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight]};
   if (S.tool === 'laser') { placeDot(); return; }
   snapshot(pg);
   if (S.tool === 'erase') { drawing.removed = 0; eraseAt(pt); placeDot(); return; }
   const t = S.tool, w = t === 'hl' ? S.width * 5 : S.width;
   drawing.s = {t, c: S.ink, w, p: [pt]};
-  drawing.live = document.createElementNS(NS, 'g'); inks.append(drawing.live);
+  drawing.live = document.createElementNS(NS, 'svg'); drawing.live.setAttribute('class', 'live'); drawing.live.setAttribute('viewBox', `0 0 ${pg.w} ${pg.h}`); drawing.live.setAttribute('preserveAspectRatio', 'none');
+  drawing.done = document.createElementNS(NS, 'g'); drawing.tail = document.createElementNS(NS, 'g'); drawing.live.append(drawing.done, drawing.tail); drawing.cut = 0;
+  el.append(drawing.live);
   liveDraw(); placeDot();
 }
 /* ---------- hold to make shape / scribble to erase ---------- */
@@ -1013,7 +1034,15 @@ function scheduleInk(pg) { inkPg = pg; if (!inkRAF) inkRAF = requestAnimationFra
 let liveRAF = 0;
 function liveDraw() {
   if (liveRAF) return;
-  liveRAF = requestAnimationFrame(() => { liveRAF = 0; const d = drawing; if (d && d.s && d.live) d.live.innerHTML = strokeSVG(d.s, true); });
+  liveRAF = requestAnimationFrame(() => {
+    liveRAF = 0; const d = drawing; if (!d || !d.s || !d.live) return;
+    const s = d.s;
+    if (s.t === 'pen' && s.p.length - d.cut > 80) {                     // freeze a finished piece (opaque ink: overlap is invisible)
+      const end = s.p.length - 8;
+      d.done.insertAdjacentHTML('beforeend', strokeSVG({...s, p: s.p.slice(d.cut, end + 1)}, true)); d.cut = end;
+    }
+    d.tail.innerHTML = strokeSVG(s.t === 'pen' ? {...s, p: s.p.slice(d.cut)} : s, true);
+  });
 }
 pagesEl.addEventListener('pointermove', e => {
   if (touches.has(e.pointerId) && !(drawing && drawing.id === e.pointerId)) {
@@ -1051,7 +1080,8 @@ function endPointer(e) {
       d.pg.strokes.push(d.s); redrawInk(d.pg);
     } else if (S.scribble && d.s.t === 'pen' && scribbleErase(d.pg, d.s)) {             // scribble to erase
       redrawInk(d.pg);
-    } else { d.pg.strokes.push(d.s); d.live.innerHTML = strokeSVG(d.s); }              // keep the finished path
+    } else { d.pg.strokes.push(d.s); d.inks.insertAdjacentHTML('beforeend', strokeSVG(d.s)); }   // finished stroke joins the page once
+    d.live.remove();
 
   }
   else if (!d.removed) undo.pop();
@@ -1163,7 +1193,7 @@ $('#fsTools').addEventListener('click', () => { document.body.classList.toggle('
 document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && document.body.classList.contains('full')) setFull(false); });
 $('#bZi').addEventListener('click', () => setZoom(zoom * 1.15));
 $('#bZo').addEventListener('click', () => setZoom(zoom / 1.15));
-$('#bBack').addEventListener('click', () => { setFull(false); clearTimeout(saveT); if (note) dbPut(note).then(showLibrary); });
+$('#bBack').addEventListener('click', () => { setFull(false); saveNote = null; clearTimeout(saveT); if (note) dbPut(note).then(showLibrary); });
 $('#bSide').addEventListener('click', () => { $('#side').hidden = !$('#side').hidden; $('#bSide').classList.toggle('on', !$('#side').hidden); updateSide(); setTimeout(layout, 0); });
 $('#title').addEventListener('input', e => { note.title = e.target.value || 'Untitled'; dirty(); });
 $('#bAdd').addEventListener('click', () => addPage(cur + 1));
