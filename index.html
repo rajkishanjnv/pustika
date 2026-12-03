@@ -219,6 +219,7 @@ dialog input[type=text]{border-color:var(--line);width:100%}
   <label class="t">Pen only (palm rejection; fingers scroll) <input type="checkbox" id="sPen"></label>
   <label class="t">Hide mouse pointer over pages <input type="checkbox" id="sCur"></label>
   <label class="t">Gaps between pages <input type="checkbox" id="sGap"></label>
+  <label class="t">Sharpness <span class="seg" id="sQual"></span></label>
   <label class="t">Scribble to erase <input type="checkbox" id="sScr"></label>
   <label class="t">Hold to make shape <input type="checkbox" id="sShape"></label>
   <h3>Pen colours</h3>
@@ -237,6 +238,7 @@ dialog input[type=text]{border-color:var(--line);width:100%}
   <label class="t">Laser tail while writing <input type="checkbox" id="sTailPen"></label>
   <label class="t">Keep last tail until next stroke <input type="checkbox" id="sKeep"></label>
   <label class="t">Laser colour <input type="color" id="sLaserC" style="width:34px;height:34px;border:0;padding:0;background:none"></label>
+  <label class="t">Laser size <input type="range" id="sLaserSize" min="3" max="40" step="1"></label>
   <label class="t">Laser tail length <input type="range" id="sLife" min="0.3" max="6" step="0.1"></label>
   <label class="t">Tail length while writing <input type="range" id="sPenLife" min="0.3" max="10" step="0.1"></label>
   <label class="t" style="margin-top:8px">Record microphone <input type="checkbox" id="sMic"></label>
@@ -297,7 +299,7 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const S = Object.assign({penOnly: matchMedia('(pointer:coarse)').matches, hideCursor:false, gaps:true,
   paper:'lined', color:'white', dot:true, dotSize:9, dotColor:DOTS[0], mic:true, recBtn:true,
   tool:'pen', ink:INKS[0], width:2.5, eraseMode:'obj', size:'a4p', cw:210, ch:297, palette:INKS.slice(), folders:[], folder:'',
-  laserTail:true, tailWithPen:false, keepTail:false, laserColor:'#ff3b30', laserLife:1, penTailLife:3, scribble:true, shapes:true}, (() => { try { return JSON.parse(localStorage.getItem('mn-settings')) || {}; } catch { return {}; } })());
+  laserTail:true, tailWithPen:false, keepTail:false, laserColor:'#ff3b30', laserLife:1, penTailLife:3, scribble:true, shapes:true, quality:1.5, laserSize:10}, (() => { try { return JSON.parse(localStorage.getItem('mn-settings')) || {}; } catch { return {}; } })());
 const saveS = () => { try { localStorage.setItem('mn-settings', JSON.stringify(S)); } catch {} };
 
 /* ---------- storage: IndexedDB (notes + blobs), memory fallback ---------- */
@@ -396,13 +398,25 @@ function drawStroke(ctx, s, k) {
     ctx.stroke();
   } else {
     if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0] * k, p[0][1] * k, s.w * pw(p[0][2]) * k / 2, 0, 7); ctx.fill(); }
-    for (let i = 1; i < p.length; i++) seg(ctx, s, p[i - 1], p[i], k);
+    else penPieces(ctx, s, k, 0, p.length);
   }
   ctx.restore();
 }
-function seg(ctx, s, a, b, k) {
-  ctx.lineWidth = s.w * pw((a[2] + b[2]) / 2) * k;
-  ctx.beginPath(); ctx.moveTo(a[0] * k, a[1] * k); ctx.lineTo(b[0] * k, b[1] * k); ctx.stroke();
+// Smooth pen: each piece is a curve from the middle of one segment to the middle of the next,
+// bent through the real point, so corners are round and edges are clean at any zoom.
+const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+function pAt(p, i) { const a = p[Math.max(0, i - 1)], b = p[i], c = p[Math.min(p.length - 1, i + 1)]; return ((a[2] ?? .5) + 2 * (b[2] ?? .5) + (c[2] ?? .5)) / 4; }
+function penPieces(ctx, s, k, from, to) {
+  const p = s.p, n = p.length;
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = s.c;
+  for (let i = Math.max(0, from); i < Math.min(to, n); i++) {
+    ctx.lineWidth = s.w * pw(pAt(p, i)) * k;
+    ctx.beginPath();
+    if (i === 0) { const m = mid(p[0], p[1]); ctx.moveTo(p[0][0] * k, p[0][1] * k); ctx.lineTo(m[0] * k, m[1] * k); }
+    else if (i === n - 1) { const m = mid(p[n - 2], p[n - 1]); ctx.moveTo(m[0] * k, m[1] * k); ctx.lineTo(p[n - 1][0] * k, p[n - 1][1] * k); }
+    else { const a = mid(p[i - 1], p[i]), b = mid(p[i], p[i + 1]); ctx.moveTo(a[0] * k, a[1] * k); ctx.quadraticCurveTo(p[i][0] * k, p[i][1] * k, b[0] * k, b[1] * k); }
+    ctx.stroke();
+  }
 }
 function drawInk(ctx, pg, k) {
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
@@ -623,10 +637,13 @@ function layout() {
   placeDot();
 }
 async function renderEl(el) {
-  const pg = el._pg, dpr = Math.min(devicePixelRatio || 1, 2), k = scale * dpr;
+  const pg = el._pg, dpr = Math.min((devicePixelRatio || 1) * (S.quality || 1), 4);
+  let k = scale * dpr;
+  const maxPx = 20e6;                                   // keep each page canvas within browser limits
+  if (pg.w * k * pg.h * k > maxPx) k = Math.sqrt(maxPx / (pg.w * pg.h));
   const W = Math.round(pg.w * k), H = Math.round(pg.h * k);
   const [bg, ink] = el.querySelectorAll('canvas');
-  for (const c of [bg, ink]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  for (const c of [bg, ink]) if (c.width !== W || c.height !== H) { c.width = W; c.height = H; c.getContext('2d').imageSmoothingQuality = 'high'; }
   el._k = k; el._r = true;
   drawInk(ink.getContext('2d'), pg, k);
   await drawBg(bg.getContext('2d'), pg, k);
@@ -758,8 +775,8 @@ document.addEventListener('paste', e => {
 const dot = document.createElement('div'); dot.className = 'dot';
 let anchor = null, hoverPt = null;
 function styleDot() {
-  const c = S.tool === 'laser' ? S.laserColor : S.dotColor;
-  Object.assign(dot.style, {width: S.dotSize + 'px', height: S.dotSize + 'px', background: c, boxShadow: `0 0 ${S.dotSize}px ${c}`, borderWidth: Math.max(1, S.dotSize / 9) + 'px'});
+  const laser = S.tool === 'laser', c = laser ? S.laserColor : S.dotColor, z = laser ? S.laserSize : S.dotSize;
+  Object.assign(dot.style, {width: z + 'px', height: z + 'px', background: c, boxShadow: `0 0 ${z}px ${c}`, borderWidth: Math.max(1, z / 9) + 'px'});
 }
 
 /* ---------- laser tail (fading trail that scrolls with the page) ---------- */
@@ -781,8 +798,8 @@ function drawTrail() {
   const now = frozenAt ?? performance.now();
   trail = trail.filter(p => now - p.t < p.life);
   const pos = p => { const el = els.get(p.id); if (!el) return null; const e = el.getBoundingClientRect(); return [e.left - r.left + p.x / el._pg.w * e.width, e.top - r.top + p.y / el._pg.h * e.height]; };
-  const w = Math.max(3, S.dotSize * .7);
-  ctx.lineCap = 'round'; ctx.strokeStyle = S.laserColor; ctx.shadowColor = S.laserColor; ctx.shadowBlur = w * 1.5;
+  const w = Math.max(2, S.laserSize * .7);
+  ctx.lineCap = 'butt'; ctx.strokeStyle = S.laserColor; ctx.shadowColor = S.laserColor; ctx.shadowBlur = w * 1.5;   // butt ends: no beads where segments overlap
   for (let i = 1; i < trail.length; i++) {
     const a = trail[i - 1], b = trail[i]; if (a.s !== b.s) continue;
     const pa = pos(a), pb = pos(b); if (!pa || !pb) continue;
@@ -920,8 +937,8 @@ function eraseAt(pt) {
 function liveDraw(from) {
   const d = drawing, s = d.s, k = d.el._k;
   if (s.t === 'pen') {
-    d.ctx.save(); d.ctx.lineCap = 'round'; d.ctx.strokeStyle = d.ctx.fillStyle = s.c;
-    if (s.p.length === 1) drawStroke(d.ctx, s, k); else for (let i = Math.max(1, from || 1); i < s.p.length; i++) seg(d.ctx, s, s.p[i - 1], s.p[i], k);
+    d.ctx.save(); d.ctx.setTransform(1, 0, 0, 1, 0, 0); d.ctx.fillStyle = s.c;
+    if (s.p.length === 1) drawStroke(d.ctx, s, k); else penPieces(d.ctx, s, k, Math.max(0, (from || 1) - 2), s.p.length - 1);
     d.ctx.restore();
   } else { d.ctx.setTransform(1, 0, 0, 1, 0, 0); d.ctx.clearRect(0, 0, d.snap.width, d.snap.height); d.ctx.drawImage(d.snap, 0, 0); drawStroke(d.ctx, s, k); }
 }
@@ -960,7 +977,7 @@ function endPointer(e) {
       d.pg.strokes.push(d.s); drawInk(d.ctx, d.pg, d.el._k);
     } else if (S.scribble && d.s.t === 'pen' && scribbleErase(d.pg, d.s)) {             // scribble to erase
       drawInk(d.ctx, d.pg, d.el._k);
-    } else { d.pg.strokes.push(d.s); if (d.s.t !== 'pen') drawInk(d.ctx, d.pg, d.el._k); }
+    } else { d.pg.strokes.push(d.s); drawInk(d.ctx, d.pg, d.el._k); }
   }
   else if (!d.removed) undo.pop();
   changed(d.pg); placeDot();
@@ -1156,6 +1173,10 @@ function openSettings() {
   $('#sScr').checked = S.scribble; $('#sShape').checked = S.shapes;
   $('#sTail').checked = S.laserTail; $('#sTailPen').checked = S.tailWithPen; $('#sKeep').checked = S.keepTail;
   $('#sLaserC').value = S.laserColor; $('#sLife').value = S.laserLife; $('#sPenLife').value = S.penTailLife;
+  $('#sLaserSize').value = S.laserSize;
+  swatches($('#sQual'), [['1', 'Normal'], ['1.5', 'High'], ['2', 'Sharpest']], String(S.quality), v => {
+    S.quality = +v; saveS(); if (note) { for (const el of els.values()) if (el._r) renderEl(el); }
+  }, true);
   renderPalette();
   $('#dSet').showModal();
 }
@@ -1166,6 +1187,7 @@ bindCheck('#sScr', 'scribble'); bindCheck('#sShape', 'shapes'); bindCheck('#sTai
 $('#sCw').addEventListener('change', e => { S.cw = +e.target.value || 210; saveS(); });
 $('#sCh').addEventListener('change', e => { S.ch = +e.target.value || 297; saveS(); });
 $('#sLaserC').addEventListener('input', e => { S.laserColor = e.target.value; saveS(); styleDot(); });
+$('#sLaserSize').addEventListener('input', e => { S.laserSize = +e.target.value; saveS(); styleDot(); });
 $('#sLife').addEventListener('input', e => { S.laserLife = +e.target.value; saveS(); });
 $('#sPenLife').addEventListener('input', e => { S.penTailLife = +e.target.value; saveS(); });
 function renderPalette() {
